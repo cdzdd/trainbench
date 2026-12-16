@@ -1905,7 +1905,7 @@ function datasetEntry(name: string): { name: string; bytes?: number; mtimeMs?: n
 function writeTrainLineage(task: TrainTask): void {
   const remote = task.params.mode === 'remote';
   /* Records the endpoint actually used (task-level param or global preference); resume and monitoring locate the server by it */
-  const remoteEndpoint = remote ? remoteTrainingEndpoint(task) : null;
+  const remoteEndpoint = remote ? taskRemoteEndpoint(task) : null;
   const checkpoints = listTrainCheckpoints(task.outputDir).map((c) => ({
     name: c.name,
     path: join(task.outputDir, c.name),
@@ -2039,6 +2039,33 @@ function remoteTrainingEndpoint(task: { params: Record<string, string | number |
   return endpoint;
 }
 
+/** Value following `flag` in a spawn argv ('' when absent). */
+function argValue(args: string[], flag: string): string {
+  const i = args.indexOf(flag);
+  return i >= 0 && i + 1 < args.length ? args[i + 1] : '';
+}
+
+/** Endpoint and credential the task was actually launched with (spawn argv snapshot). Stop/checkpoint
+ * calls authorize by the token that created the run, so a settings change between start and release
+ * must not swap them (else the server answers unknown handle / 401 / 403). twinkle_client falls back
+ * to TWINKLE_SERVER_TOKEN / 'EMPTY_TOKEN' when no --server_api_key flag was passed, so the snapshot
+ * mirrors that fallback; tasks restored from masked history re-resolve the credential live. */
+function taskRemoteEndpoint(task: {
+  params: Record<string, string | number | boolean>;
+  args?: string[];
+}): { baseUrl: string; apiKey: string } | null {
+  const args = task.args ?? [];
+  const baseUrl = argValue(args, '--server_base_url').replace(/\/+$/, '');
+  if (!baseUrl) return remoteTrainingEndpoint(task);
+  const rawKey = argValue(args, '--server_api_key');
+  if (rawKey && rawKey !== MASK) return { baseUrl, apiKey: rawKey };
+  if (rawKey === MASK) {
+    const resolved = remoteTrainingEndpoint(task);
+    if (resolved?.apiKey) return { baseUrl, apiKey: resolved.apiKey };
+  }
+  return { baseUrl, apiKey: String(process.env.TWINKLE_SERVER_TOKEN ?? '').trim() || 'EMPTY_TOKEN' };
+}
+
 /** Spawn argv for the remote endpoint: the endpoint is always resolvable (hub default as fallback); apiKey is not injected when empty (server auth disabled) */
 function remoteEndpointArgs(task: { params: Record<string, string | number | boolean> }): string[] {
   const endpoint = remoteTrainingEndpoint(task);
@@ -2167,7 +2194,15 @@ async function twinkleServerFetch(
   const res = await fetch(`${twinkleApiBase(endpoint.baseUrl)}${path}`, {
     ...init,
     headers: {
-      ...(endpoint.apiKey ? { Authorization: `Bearer ${endpoint.apiKey}` } : {}),
+      /* Complete twinkle protocol headers: the server middleware requires x-request-id and reads the
+         token from Twinkle-Authorization first (same pair twinkle_client sends). */
+      'x-request-id': randomUUID(),
+      ...(endpoint.apiKey
+        ? {
+            Authorization: `Bearer ${endpoint.apiKey}`,
+            'Twinkle-Authorization': `Bearer ${endpoint.apiKey}`,
+          }
+        : {}),
       ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(init.headers as Record<string, string> | undefined),
     },
@@ -2198,17 +2233,29 @@ async function serverTrainingCheckpoints(
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
+/** Model path segment as the twinkle client addresses it: any hub scheme (ms://, hf://) is stripped
+ * and '/' stays a literal path separator (encoding it to %2F is rejected by gateways with 403/404). */
+function remoteModelPath(model: string): string {
+  const bare = model.includes('://') ? model.slice(model.indexOf('://') + 3) : model;
+  return bare.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+}
+
 /** Explicit stop of a server-side training (token auth + training id; does not need the driver's session) */
 async function serverStopTraining(
   endpoint: { baseUrl: string; apiKey: string },
   model: string,
   runId: string,
 ): Promise<void> {
-  await twinkleServerFetch(
-    endpoint, `/model/${encodeURIComponent(model)}/twinkle/stop_training`, {
+  const res = await twinkleServerFetch(
+    endpoint, `/model/${remoteModelPath(model)}/twinkle/stop_training`, {
       method: 'POST',
       body: JSON.stringify({ training_id: runId, adapter_name: 'default' }),
     });
+  /* stop_training answers a task envelope: a failed/cancelled release must not be reported as success */
+  if (res.status === 'failed' || res.status === 'cancelled') {
+    const error = (res.error ?? {}) as { error?: string; message?: string };
+    throw new Error(`stop_training ${String(res.status)}: ${error.error ?? error.message ?? 'release failed'}`);
+  }
 }
 
 /** Assembles task fields into full spawn args; trainArgs is the only source of args (called once at creation) */
@@ -3733,7 +3780,7 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
   }
   /* Remote form: the checkpoint lives on the server (twinkle:// URI) and is scored through the same gateway with adapter_uri - no local card, no local checkpoint directory */
   if (task.params.mode === 'remote') {
-    const endpoint = remoteTrainingEndpoint(task);
+    const endpoint = taskRemoteEndpoint(task);
     const block = async (text: string): Promise<void> => {
       await pushResearchEvent(session.id, 'eval-blocked', text);
       await mutateResearch(session.id, (s) => {
@@ -4607,6 +4654,14 @@ function swiftApiPlugin(): Plugin {
       }, 5000);
       server.httpServer?.on('close', () => clearInterval(turnTimer));
       /* Troubleshooting discriminator (frontmost): every incoming /api request leaves one line - any request reaching the container is recorded, to adjudicate whether 'error reported but no server trace' failures belong to the browser/gateway layer (never arrived) or the middleware routing layer (arrived but handled elsewhere). */
+      /* ModelScope Studio's FC ingress rejects DELETE/PATCH with 403 ("unauthorized method") before requests reach this server. The browser sends POST + x-http-method-override instead; restore the real method before logging/routing so every route stays unchanged. */
+      server.middlewares.use((req, _res, next) => {
+        const override = String(req.headers['x-http-method-override'] ?? '').trim().toUpperCase();
+        if (req.method === 'POST' && (override === 'DELETE' || override === 'PATCH') && req.url?.startsWith('/api/')) {
+          req.method = override;
+        }
+        next();
+      });
       server.middlewares.use((req, _res, next) => {
         if (req.url?.startsWith('/api/')) {
           console.log(`[api-req] ${req.method} ${req.url}`);
@@ -6650,7 +6705,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const remote = task.params.mode === 'remote';
             /* Remote form: checkpoints live in the server-side store (twinkle:// URI) and the local output is not enumerable — forward the server's training_runs API (run id parsed from the driver log echo). */
             if (remote) {
-              const endpoint = remoteTrainingEndpoint(task);
+              const endpoint = taskRemoteEndpoint(task);
               if (!endpoint) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
@@ -6735,7 +6790,7 @@ function remoteFullParamNodes(graph: { resource?: { mode?: unknown }; nodes?: Ar
             const body = (await readJsonBody(req)) as { keep?: unknown };
             const keep = Number.isInteger(body.keep) && (body.keep as number) > 0 ? (body.keep as number) : 1;
             if (task.params.mode === 'remote') {
-              const endpoint = remoteTrainingEndpoint(task);
+              const endpoint = taskRemoteEndpoint(task);
               if (!endpoint || !task.remoteRunId) {
                 res.statusCode = 409;
                 res.setHeader('Content-Type', 'application/json');
@@ -7209,7 +7264,7 @@ if (req.method === 'POST' && !seg0) {
               pushTrainLog(task, errMsg('[TrainBench] 用户停止训练', '[TrainBench] Training stopped by user'));
               /* Remote form: killing the local driver only stops the request source — the server-side training (adapter slot / queued task) is still alive and must be released explicitly. Forward stop_training (token auth + run id; no driver session needed); failures are logged loudly (invariant: stop must not pretend completion — when the server is unreachable it must be visible in the log). Once the driver is killed the session heartbeat stops; the server's expiry reclamation is the fallback when this channel is unavailable. */
               if (task.params.mode === 'remote') {
-                const endpoint = remoteTrainingEndpoint(task);
+                const endpoint = taskRemoteEndpoint(task);
                 if (endpoint && task.remoteRunId) {
                   try {
                     await serverStopTraining(endpoint, task.model, task.remoteRunId);
