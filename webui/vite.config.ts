@@ -2857,10 +2857,29 @@ function scriptSummary(t: ScriptTask): string | undefined {
 }
 
 /** Tail of output.log in the task directory (restores the log buffer after restart; empty when the file is missing) */
+/** Read the tail of a file (bounded byte window) so restoring large logs on startup does not read whole files synchronously. */
+function readTailText(file: string, maxBytes = 512 * 1024): string {
+  const st = statSync(file);
+  const length = Math.min(st.size, maxBytes);
+  const fd = openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(length);
+    readSync(fd, buf, 0, length, st.size - length);
+    let text = buf.toString('utf-8');
+    if (st.size > length) {
+      /* The window may start mid-line/mid-UTF8 character: drop the first partial line. */
+      const nl = text.indexOf('\n');
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    return text;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function readTaskLogTail(dir: string, cap = 500): string[] {
   try {
-    const lines = readFileSync(join(dir, 'output.log'), 'utf-8').split('\n').filter(Boolean);
-    return lines.slice(-cap);
+    return readTailText(join(dir, 'output.log')).split('\n').filter(Boolean).slice(-cap);
   } catch {
     return [];
   }
@@ -3079,7 +3098,7 @@ function publicScriptTask(t: ScriptTask) {
 /* Script orphan adoption (aligned with training/deploy adoption): live scripts are rebuilt into the list from the pid in meta (log restored from the output.log tail); scripts that ended during the restart are finalized by exit_code (done/failed if present, failed-lost otherwise), and undelivered wakeups are re-pushed to the originating conversation. Tasks whose final state was already delivered are not rebuilt - they stay on disk as history so the list does not grow unboundedly. */
 function readScriptLogTail(id: string): string[] {
   try {
-    const lines = readFileSync(join(scriptTaskDir(id), 'output.log'), 'utf-8')
+    const lines = readTailText(join(scriptTaskDir(id), 'output.log'))
       .split('\n')
       /* Scripts may emit tqdm progress frames too (\r-separated); split them the same way as the in-memory log */
       .flatMap((l) => l.split('\r'))
@@ -3995,7 +4014,10 @@ async function adoptOrphanTrainTasks(): Promise<void> {
   for (const [outputDir, { pid, argv }] of byOutput) {
     const segs = outputDir.split(sep).filter(Boolean);
     const id = segs.length >= 2 && segs[segs.length - 1] === 'output' ? segs[segs.length - 2] : `adopted-${pid}`;
-    if (trainTasks.has(id)) continue;
+    /* History loads synchronously before this async adoption, so a terminal history entry with the
+       same id may already be in the map: a live process is newer truth and replaces it. Only an
+       in-memory running task (already handled) is skipped. */
+    if (trainTasks.get(id)?.status === 'running') continue;
     const joined = argv.join(' ');
     const taskType = (joined.match(/swift\.dev\.cli\.(sft|pt|rl)/)?.[1] ?? 'sft') as TrainTask['taskType'];
     const pick = (flag: string): string | undefined => {
@@ -4590,13 +4612,17 @@ function swiftApiPlugin(): Plugin {
           });
         },
       });
-      /* Restart recovery, three steps, order is semantics: adoption (live processes, latest truth) first, script TTL cleanup in the middle, history index (final-state snapshots, older truth) last - live tasks with the same id override stale final states in history. Cleanup sits in the middle because it deletes workspace script source files and its reference check needs adoption to first load live tasks (e.g. running) that are not in history into memory. */
+      /* Restart recovery: synchronous history + script adoption/cleanup must complete during
+         configureServer so the very first /api/train poll already sees historical tasks (async
+         process probes below used to run first, leaving early polls empty until pgrep/deploy probes
+         finished). Loaded history entries skip ids already restored (live adopted scripts); async
+         training/deploy adoption later overwrites any stale terminal entry with the live process. */
+      adoptOrphanScriptTasks();
+      pruneScriptHistory();
+      loadHistory();
       void (async () => {
         await adoptOrphanDeploys();
         await adoptOrphanTrainTasks();
-        adoptOrphanScriptTasks();
-        pruneScriptHistory();
-        loadHistory();
       })();
       /* Research watcher: ticks every 2s watching training/eval state transitions; conclusions go to the event queue. Clear the timer on server shutdown - a vite config restart reruns configureServer in the same process and without cleanup watchers would stack. */
       const researchTimer = setInterval(() => void researchTick(), 2000);
