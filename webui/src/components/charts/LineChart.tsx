@@ -2,7 +2,7 @@
 
 import { useId, type KeyboardEvent, type MouseEvent } from 'react';
 import { neutral } from '@/theme/theme';
-import { formatYTicks } from './formatYTicks';
+import { formatYTicks, trainingStepTicks } from './chartTicks';
 
 /** Learning rates and other tiny values would print as 0.0000 */
 export function formatChartValue(v: number): string {
@@ -75,13 +75,13 @@ export function LineChart({
     (_, i) => yStart + i * yStep,
   );
   const yLabels = formatYTicks(yTicks, yDecimals);
-  /* x axis: integer mode takes ticks at integer steps (every point labeled when span <= 9, step grows automatically for larger spans), aligned with data points; non-integer mode keeps the old five-way approximation (compatible with the training page) */
+  /* Research rounds use a fixed integer stride. Training charts show up to five steps. */
   const xSpan = xMax - xMin;
   const xStep = Math.max(1, Math.ceil(xSpan / 4));
   const xRelaxed = xStep <= 2 ? 1 : xStep;
   const xTicks = xInteger
     ? Array.from({ length: Math.floor(xSpan / xRelaxed) + 1 }, (_, i) => xMin + i * xRelaxed)
-    : Array.from({ length: 5 }, (_, i) => xMin + (xSpan / 4) * i);
+    : trainingStepTicks(xMin, xMax);
 
   const nearestIndex = (x: number) => {
     let best = 0;

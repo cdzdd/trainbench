@@ -1,5 +1,12 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
+/** Round the positions with the labels so each training step appears at most once. */
+export function trainingStepTicks(min: number, max: number): number[] {
+  const ticks = Array.from({ length: 5 }, (_, i) => min + ((max - min) / 4) * i);
+  if (!Number.isInteger(min) || !Number.isInteger(max)) return ticks;
+  return [...new Set(ticks.map(Math.round))];
+}
+
 /** Keep the usual decimal labels when they distinguish neighboring grid lines. */
 export function formatYTicks(ticks: number[], decimals = 2): string[] {
   const count = new Set(ticks).size;
